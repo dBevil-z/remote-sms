@@ -36,10 +36,6 @@ public class SmsSyncService extends Service {
     private static final String TAG = "RemoteSms";
     private static final String CHANNEL_ID = "remote_sms_sync";
     private static final int NOTIFICATION_ID = 8601;
-    private static final long POLL_INTERVAL_MS = 10 * 60_000;
-    private static final long WATCHDOG_INTERVAL_MS = 10 * 60_000;
-    private static final long FRP_CHECK_INTERVAL_MS = 5 * 60_000;
-    private static final long WATCHDOG_STUCK_MS = 2 * 60_000;
     private static final String KEY_LOW_BATTERY_ALERT_ACTIVE = "low_battery_alert_active";
     static final String ACTION_WATCHDOG = "dev.dbevil.remotesms.WATCHDOG";
     static final String ACTION_SMS_RECEIVED_CHECK = "dev.dbevil.remotesms.SMS_RECEIVED_CHECK";
@@ -58,22 +54,23 @@ public class SmsSyncService extends Service {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService watchdogExecutor = Executors.newSingleThreadExecutor();
-    private volatile boolean watchdogRunning;
-    private volatile long watchdogStartedAt;
+    private boolean watchdogRunning;
+    private boolean checkAgain;
+    private PowerManager.WakeLock tunnelWakeLock;
+    private WifiManager.WifiLock wifiLock;
+    private final Runnable checkTunnel = () -> requestWatchdog(true);
     private Boolean lastNetworkOk;
     private Boolean lastLocalWebOk;
     private Boolean lastFrpOk;
     private boolean frpMissingLogged;
     private long lastFrpCheckAt;
-    private PowerManager.WakeLock serviceWakeLock;
-    private WifiManager.WifiLock wifiLock;
 
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
             requestWatchdog(false);
             syncRecentInbox();
-            handler.postDelayed(this, POLL_INTERVAL_MS);
+            handler.postDelayed(this, ServicePowerPolicy.POLL_INTERVAL_MS);
         }
     };
 
@@ -108,7 +105,7 @@ public class SmsSyncService extends Service {
         AlarmManager alarm = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
         if (alarm == null) return;
         PendingIntent pendingIntent = watchdogIntent(app);
-        long triggerAt = System.currentTimeMillis() + WATCHDOG_INTERVAL_MS;
+        long triggerAt = System.currentTimeMillis() + ServicePowerPolicy.WATCHDOG_INTERVAL_MS;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
         } else {
@@ -127,14 +124,12 @@ public class SmsSyncService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        startForeground(NOTIFICATION_ID, notification());
         EmbeddedHttpServer.start(this);
-        FrpClient.ensureRunning(this);
         scheduleWatchdog(this);
         serviceStartedAt = System.currentTimeMillis();
         AppLog.add(this, "service", "短信服务启动，Web 端口 8787");
-        startForeground(NOTIFICATION_ID, notification());
-        acquireKeepAliveLocks();
-        handler.post(poll);
+        handler.postDelayed(poll, ServicePowerPolicy.POLL_INTERVAL_MS);
     }
 
     @Override
@@ -146,10 +141,6 @@ public class SmsSyncService extends Service {
         if (fromSms) {
             AppLog.add(this, "watchdog", "收到短信后触发服务健康检查");
         }
-        if (forceWatchdog) {
-            AppLog.add(this, "watchdog", "配置更新后触发服务健康检查");
-        }
-        FrpClient.ensureRunning(this);
         requestWatchdog(fromSms || forceWatchdog);
         if (!fromSms && !forceWatchdog) {
             syncRecentInbox();
@@ -159,9 +150,9 @@ public class SmsSyncService extends Service {
 
     @Override
     public void onDestroy() {
-        handler.removeCallbacks(poll);
+        handler.removeCallbacksAndMessages(null);
+        updateTunnelLocks(false);
         scheduleWatchdog(this);
-        releaseKeepAliveLocks();
         AppLog.add(this, "service", "短信服务销毁，等待系统自动拉起");
         watchdogExecutor.shutdownNow();
         super.onDestroy();
@@ -205,29 +196,36 @@ public class SmsSyncService extends Service {
     }
 
     private void requestWatchdog(boolean immediate) {
-        long now = System.currentTimeMillis();
-        if (watchdogRunning && now - watchdogStartedAt <= WATCHDOG_STUCK_MS) return;
+        if (watchdogExecutor.isShutdown()) return;
         if (watchdogRunning) {
-            AppLog.add(this, "watchdog", "上一次巡检超时，强制开始新一轮");
+            checkAgain |= immediate;
+            return;
         }
+        boolean tunnelRunning = FrpClient.ensureRunning(this);
+        updateTunnelLocks(tunnelRunning);
         watchdogRunning = true;
-        watchdogStartedAt = now;
         watchdogExecutor.execute(new Runnable() {
             @Override
             public void run() {
+                PowerManager.WakeLock wakeLock = acquireWakeLock(SmsSyncService.this, "RemoteSms:watchdog");
                 try {
-                    runWatchdog(immediate);
+                    runWatchdog(immediate, tunnelRunning);
                 } finally {
-                    watchdogRunning = false;
-                    watchdogStartedAt = 0;
+                    releaseWakeLock(wakeLock);
+                    handler.post(() -> {
+                        watchdogRunning = false;
+                        if (checkAgain) {
+                            checkAgain = false;
+                            requestWatchdog(true);
+                        }
+                    });
                 }
             }
         });
     }
 
-    private void runWatchdog(boolean immediate) {
+    private void runWatchdog(boolean immediate, boolean tunnelRunning) {
         EmbeddedHttpServer.start(this);
-        FrpClient.ensureRunning(this);
         lastWatchdogAt = System.currentTimeMillis();
         lastWatchdogImmediate = immediate;
         EmailForwarder.drainPending(this);
@@ -256,13 +254,19 @@ public class SmsSyncService extends Service {
         }
 
         long now = System.currentTimeMillis();
-        if (immediate || now - lastFrpCheckAt >= FRP_CHECK_INTERVAL_MS) {
+        if (!networkOk || !localWebOk) {
+            publicReachable = false;
+            publicError = networkOk ? "本机 Web 服务异常" : "网络不可用";
+            FrpClient.clearPublicFailures();
+            if (tunnelRunning) scheduleTunnelCheck(false);
+        } else if (immediate || now - lastFrpCheckAt >= ServicePowerPolicy.FRP_CHECK_INTERVAL_MS) {
             lastFrpCheckAt = now;
-            checkFrpEntry();
+            checkFrpEntry(tunnelRunning);
         }
     }
 
-    private void checkFrpEntry() {
+    private void checkFrpEntry(boolean tunnelRunning) {
+        handler.removeCallbacks(checkTunnel);
         Config.FrpConfig frp = Config.frpConfig(this);
         if (frp.publicUrl.isEmpty()) {
             if (!frpMissingLogged) {
@@ -270,26 +274,44 @@ public class SmsSyncService extends Service {
                 frpMissingLogged = true;
             }
             lastFrpOk = null;
+            publicReachable = null;
+            publicError = "";
+            FrpClient.clearPublicFailures();
             return;
         }
         frpMissingLogged = false;
         String healthUrl = healthUrl(frp.publicUrl);
         CheckResult result = checkHttpResult(healthUrl, 4500);
+        if (!result.ok && FrpRuntimeSupport.isRecoverablePublicCheckError(result.error)) {
+            sleep(1000);
+            result = checkHttpResult(healthUrl, 4500);
+        }
         boolean ok = result.ok;
         lastPublicCheckAt = System.currentTimeMillis();
         publicReachable = ok;
         publicError = ok ? "" : result.error;
-        if (ok) lastPublicOkAt = lastPublicCheckAt;
-        if (!ok && FrpRuntimeSupport.isRecoverablePublicCheckError(result.error)) {
+        if (ok) {
+            lastPublicOkAt = lastPublicCheckAt;
+            FrpClient.clearPublicFailures();
+        } else {
             FrpClient.recoverFromPublicFailure(this, result.error);
+        }
+        if (tunnelRunning) {
+            scheduleTunnelCheck(!ok && !Boolean.FALSE.equals(lastFrpOk)
+                    && FrpRuntimeSupport.isRecoverablePublicCheckError(result.error));
         }
         if (lastFrpOk == null || lastFrpOk != ok) {
             AppLog.add(this, "frp", ok
-                    ? "公网入口可访问 " + safeUrl(frp.publicUrl)
-                    : "公网入口检测失败，远程可能连不上 " + safeUrl(frp.publicUrl)
-                    + (result.error.isEmpty() ? "" : "，原因：" + result.error));
+                    ? "公网入口可访问" : "公网入口检测失败，远程可能连不上");
             lastFrpOk = ok;
         }
+    }
+
+    private void scheduleTunnelCheck(boolean recheck) {
+        if (watchdogExecutor.isShutdown()) return;
+        handler.removeCallbacks(checkTunnel);
+        handler.postDelayed(checkTunnel, recheck
+                ? ServicePowerPolicy.TUNNEL_RECHECK_MS : ServicePowerPolicy.TUNNEL_CHECK_MS);
     }
 
     private boolean isNetworkConnected() {
@@ -317,42 +339,49 @@ public class SmsSyncService extends Service {
         }
     }
 
-    private void acquireKeepAliveLocks() {
-        try {
-            PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
-            if (powerManager != null && serviceWakeLock == null) {
-                serviceWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RemoteSms:service");
-                serviceWakeLock.setReferenceCounted(false);
-                serviceWakeLock.acquire();
-                AppLog.add(this, "service", "已启用锁屏保活唤醒锁");
-            }
-        } catch (Exception error) {
-            AppLog.add(this, "service", "启用唤醒锁失败：" + error);
+    private void updateTunnelLocks(boolean running) {
+        if (!running) {
+            releaseWakeLock(tunnelWakeLock);
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+            return;
         }
+        // frpc's heartbeat timers stop while the CPU is suspended.
         try {
-            WifiManager wifiManager = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-            if (wifiManager != null && wifiLock == null) {
-                wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RemoteSms:wifi");
-                wifiLock.setReferenceCounted(false);
-                wifiLock.acquire();
-                AppLog.add(this, "service", "已启用 WiFi 保活锁");
+            if (tunnelWakeLock == null) {
+                PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+                tunnelWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RemoteSms:tunnel");
+                tunnelWakeLock.setReferenceCounted(false);
             }
+            tunnelWakeLock.acquire(ServicePowerPolicy.TUNNEL_WAKE_LOCK_TIMEOUT_MS);
+            if (wifiLock == null) {
+                WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                if (wifi != null) wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL, "RemoteSms:wifi");
+            }
+            if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
         } catch (Exception error) {
-            AppLog.add(this, "service", "启用 WiFi 保活锁失败：" + error);
+            AppLog.add(this, "service", "隧道保活失败：" + error);
         }
     }
 
-    private void releaseKeepAliveLocks() {
+    static PowerManager.WakeLock acquireWakeLock(Context context, String tag) {
         try {
-            if (serviceWakeLock != null && serviceWakeLock.isHeld()) serviceWakeLock.release();
+            PowerManager powerManager = (PowerManager) context.getSystemService(POWER_SERVICE);
+            if (powerManager == null) return null;
+            PowerManager.WakeLock wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag);
+            wakeLock.setReferenceCounted(false);
+            wakeLock.acquire(ServicePowerPolicy.WATCHDOG_WAKE_LOCK_TIMEOUT_MS);
+            return wakeLock;
+        } catch (Exception error) {
+            AppLog.add(context, "watchdog", "短时唤醒锁获取失败：" + error);
+            return null;
+        }
+    }
+
+    static void releaseWakeLock(PowerManager.WakeLock wakeLock) {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Exception ignored) {
         }
-        serviceWakeLock = null;
-        try {
-            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
-        } catch (Exception ignored) {
-        }
-        wifiLock = null;
     }
 
     static JSONObject stateSnapshot() throws Exception {
@@ -378,12 +407,13 @@ public class SmsSyncService extends Service {
             connection.setConnectTimeout(timeoutMs);
             connection.setReadTimeout(timeoutMs);
             connection.setRequestMethod("GET");
+            connection.setRequestProperty("Connection", "close");
             int status = connection.getResponseCode();
             return status >= 200 && status < 300
                     ? CheckResult.ok()
                     : CheckResult.fail("HTTP " + status);
         } catch (Exception error) {
-            Log.w(TAG, "health check failed " + url, error);
+            Log.w(TAG, "health check failed: " + error.getClass().getSimpleName());
             return CheckResult.fail(describeError(error));
         } finally {
             if (connection != null) connection.disconnect();
@@ -424,11 +454,6 @@ public class SmsSyncService extends Service {
             trimmed = trimmed.substring(0, trimmed.length() - 1);
         }
         return trimmed + "/health";
-    }
-
-    private String safeUrl(String publicUrl) {
-        int query = publicUrl.indexOf('?');
-        return query >= 0 ? publicUrl.substring(0, query) : publicUrl;
     }
 
     private void syncRecentInbox() {

@@ -82,6 +82,7 @@ final class EmbeddedHttpServer {
     private void handle(Socket socket) {
         try (Socket closeable = socket;
              BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(closeable.getOutputStream(), StandardCharsets.UTF_8))) {
+            closeable.setSoTimeout(15_000);
             InputStream input = closeable.getInputStream();
             String headerBlock = readHeaderBlock(input);
             BufferedReader reader = new BufferedReader(new InputStreamReader(
@@ -210,15 +211,16 @@ final class EmbeddedHttpServer {
                             request.optString("frpAuthToken", current.authToken),
                             request.optString("frpRemotePort", current.remotePort)
                     ));
-                    Config.FrpConfig updated = Config.frpConfig(context);
-                    AppLog.add(context, "config", "网页配置已更新 remotePort=" + updated.remotePort);
-                    FrpClient.restart(context, "网页配置更新");
-                    SmsSyncService.requestHealthCheck(context);
+                    AppLog.add(context, "config", "网页配置已更新");
                 }
-                JSONObject response = Config.configJson(context);
-                response.put("deviceId", Config.deviceId(context));
-                response.put("port", PORT);
-                send(writer, 200, "application/json; charset=utf-8", response.toString());
+                try {
+                    JSONObject response = Config.configJson(context);
+                    response.put("deviceId", Config.deviceId(context));
+                    response.put("port", PORT);
+                    send(writer, 200, "application/json; charset=utf-8", response.toString());
+                } finally {
+                    if ("POST".equals(method)) SmsSyncService.requestHealthCheck(context);
+                }
                 return;
             }
 
@@ -229,8 +231,8 @@ final class EmbeddedHttpServer {
 
             send(writer, 200, "text/html; charset=utf-8", html(context));
         } catch (Exception error) {
-            Log.w(TAG, "web request failed", error);
-            AppLog.add(context, "web", "请求处理失败：" + error);
+            Log.w(TAG, "web request failed: " + error.getClass().getSimpleName());
+            AppLog.add(context, "web", "请求处理失败：" + error.getClass().getSimpleName());
         }
     }
 
@@ -283,7 +285,7 @@ final class EmbeddedHttpServer {
             String proto = forwardedProto == null || forwardedProto.trim().isEmpty() ? "http" : forwardedProto.split(",")[0].trim();
             String url = proto + "://" + host.trim();
             if (Config.rememberPublicUrl(context, url)) {
-                AppLog.add(context, "frp", "已自动记录公网入口 " + url);
+                AppLog.add(context, "frp", "已自动记录公网入口");
             }
         } catch (Exception ignored) {
         }

@@ -123,6 +123,15 @@ Incoming SMS forwarding keeps the SMS body unchanged. Email send success or fail
 
 The values are stored only in Android `SharedPreferences` on the phone.
 
+## Screen-off access on Smartisan Pro 2S
+
+On Smartisan OS 7.2, check both settings for unattended use.
+
+1. In the app's battery settings (电量与优化), set background networking (允许后台联网) to 永不断网 and turn on app autostart (应用自启动). Third-party app launches can stay disabled.
+2. In Phone Manager → Power optimization (手机管理器 → 省电优化), turn off Smart sleep mode (智能休眠模式). This device-wide feature can switch off both Wi-Fi and mobile data during extended standby. Turn it back on to restore the original sleep policy.
+
+The foreground service keeps the CPU and Wi-Fi awake while the built-in frp client runs, increasing standby power use. After leaving the screen off for over five minutes, check that the public `/health` endpoint returns `{"ok":true}` from another device. Email log entries report `elapsedMs` from enqueue to the end of the SMTP attempt. Inbox delivery can take longer.
+
 ## Smartisan SMS Sending Bridge
 
 On the tested Smartisan Pro 2S, normal `SmsManager` calls from an app UID are accepted but do not reach the radio layer. The workaround is a local bridge started by `adb shell`, which submits SMS through Android's `isms` service.

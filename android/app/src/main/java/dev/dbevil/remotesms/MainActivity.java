@@ -339,9 +339,8 @@ public class MainActivity extends Activity {
             ));
             Config.EmailConfig updatedEmail = Config.emailConfig(this);
             AppLog.add(this, "config", "访问、frp 和邮件配置已保存 email="
-                    + (updatedEmail.isConfigured() ? updatedEmail.senderEmail + "->" + updatedEmail.recipientEmail : "未完整配置"));
-            FrpClient.restart(this, "配置已保存");
-            SmsSyncService.start(this);
+                    + (updatedEmail.isConfigured() ? "已配置" : "未完整配置"));
+            SmsSyncService.requestHealthCheck(this);
             updateStatus();
             Toast.makeText(this, "访问、frp 和邮件配置已保存", Toast.LENGTH_SHORT).show();
             dialog.dismiss();

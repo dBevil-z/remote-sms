@@ -479,26 +479,26 @@
     function openModal(m) { m.classList.add("open"); }
     function closeModal(m) { m.classList.remove("open"); }
     function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
-    async function apiFetch(url, options = {}, retries = 2) {
-      let lastError;
-      const method = String(options.method || "GET").toUpperCase();
-      const canRetry = method === "GET";
-      const attempts = canRetry ? retries + 1 : 1;
-      for (let i = 0; i < attempts; i++) {
+    async function getJson(url, current = () => true, onRetry) {
+      const auth = headers();
+      for (let i = 0; current(); i++) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        let retry = i < 3;
         try {
-          const r = await fetch(url, options);
-          if (r.ok || !canRetry || ![408,429,500,502,503,504].includes(r.status) || i === attempts - 1) return r;
-          lastError = new Error("HTTP " + r.status);
+          const r = await fetch(url, { headers: auth, signal: controller.signal });
+          if (r.ok) return await r.json();
+          if (![408,429,500,502,503,504].includes(r.status)) retry = false;
+          throw new Error(r.status === 401 ? "密码错误或未登录" : "读取失败 HTTP " + r.status);
         } catch (e) {
-          lastError = e;
-          if (!canRetry || i === attempts - 1) throw e;
+          if (!current()) return;
+          if (!retry) throw controller.signal.aborted ? new Error("读取超时") : e;
+        } finally {
+          clearTimeout(timeout);
         }
-        els.status.textContent = "连接重试中";
-        els.hint.textContent = "网络或 frp 可能抖动，正在第 " + (i + 2) + " 次重试";
-        els.statusBox.classList.remove("ok");
+        if (onRetry) onRetry(i + 2);
         await sleep(600 * (i + 1));
       }
-      throw lastError;
     }
     function remarks() { try { return JSON.parse(localStorage.getItem("smsRemarks") || "{}"); } catch (_) { return {}; } }
     function setRemark(number, name) { const r = remarks(); if (name) r[number] = name; else delete r[number]; localStorage.setItem("smsRemarks", JSON.stringify(r)); }
@@ -711,23 +711,44 @@
       if (endAt) p.set("endAt", String(endAt));
       return p.toString();
     }
-    async function loadDevice() { const r = await apiFetch("/api/device", { headers: headers() }, 3); if (!r.ok) throw new Error(r.status === 401 ? "密码错误或未登录" : "读取设备状态失败 HTTP " + r.status); const data = await r.json(); renderDevice(data); return data; }
-    async function loadSims() { const r = await apiFetch("/api/sims", { headers: headers() }, 3); if (!r.ok) throw new Error(r.status === 401 ? "密码错误或未登录" : "读取 SIM 失败 HTTP " + r.status); const d = await r.json(); state.sims = d.sims || []; renderSims(); }
+    let pageRequest = 0, simRequest = 0, logRequest = 0;
+    async function loadSims() {
+      const id = ++simRequest;
+      const d = await getJson("/api/sims", () => id === simRequest);
+      if (id !== simRequest) return;
+      state.sims = d.sims || [];
+      renderSims();
+    }
     async function load() {
+      const id = ++pageRequest;
+      const current = () => id === pageRequest;
       if (!els.token.value) { els.status.textContent = "未登录"; els.hint.textContent = "请在设置里填写访问密码"; els.statusBox.classList.remove("ok"); renderDevice(null); openModal(els.modal); return; }
       els.status.textContent = "正在读取"; els.hint.textContent = "正在连接坚果手机";
-      const [msg] = await Promise.all([apiFetch("/api/messages?" + queryString(state.pageSize, state.offset), { headers: headers() }, 3), loadDevice().catch(() => null)]);
-      if (!msg.ok) throw new Error(msg.status === 401 ? "密码错误或未登录" : "读取失败 HTTP " + msg.status);
-      const d = await msg.json(); state.messages = d.messages || []; state.total = d.total || 0; state.lastPageUpdateAt = Date.now(); render(); renderPager(); renderStatusMeta(); updateConnectionStatus();
+      const device = getJson("/api/device", current).catch(() => null);
+      const d = await getJson("/api/messages?" + queryString(state.pageSize, state.offset), current, attempt => {
+        els.status.textContent = "连接重试中";
+        els.hint.textContent = "网络或 frp 可能抖动，正在第 " + attempt + " 次尝试";
+        els.statusBox.classList.remove("ok");
+      });
+      if (!current()) return;
+      state.messages = d.messages || []; state.total = d.total || 0; state.lastPageUpdateAt = Date.now();
+      render(); renderPager(); renderStatusMeta();
+      els.status.textContent = "短信已更新";
+      els.hint.textContent = "正在读取设备状态";
+      device.then(data => {
+        if (!current()) return;
+        if (data) renderDevice(data);
+        else els.hint.textContent = "设备状态暂未更新";
+      });
     }
     async function copyText(text) {
       try { await navigator.clipboard.writeText(text); toast("已复制"); }
       catch (_) { const t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select(); document.execCommand("copy"); t.remove(); toast("已复制"); }
     }
     async function exportData(type) {
-      const r = await apiFetch("/api/messages?" + queryString(500, 0), { headers: headers() }, 3);
-      if (!r.ok) { toast("导出失败"); return; }
-      const data = await r.json(), rows = data.messages || [];
+      const data = await getJson("/api/messages?" + queryString(500, 0)).catch(e => toast("导出失败：" + e.message));
+      if (!data) return;
+      const rows = data.messages || [];
       let content, name, mime;
       if (type === "json") { content = JSON.stringify(rows, null, 2); name = "remote-sms.json"; mime = "application/json"; }
       else {
@@ -822,11 +843,11 @@
         '</article>').join("");
     }
     async function loadLogs() {
+      const id = ++logRequest;
       els.logsList.innerHTML = '<article class="logRow"><div class="logDetail">正在读取日志...</div></article>';
       try {
-        const r = await apiFetch("/api/logs", { headers: headers() }, 3);
-        if (!r.ok) throw new Error(r.status === 401 ? "密码错误或未登录" : "HTTP " + r.status);
-        const d = await r.json();
+        const d = await getJson("/api/logs", () => id === logRequest);
+        if (id !== logRequest) return;
         state.logs = d.entries || [];
         state.rawLogs = d.logs || "";
         state.logTypes = d.types || [];

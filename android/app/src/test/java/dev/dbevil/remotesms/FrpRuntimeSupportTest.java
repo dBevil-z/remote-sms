@@ -50,10 +50,28 @@ public class FrpRuntimeSupportTest {
 
     @Test
     public void networkRecoveryOrDnsChangeRequiresRestart() {
-        assertTrue(FrpRuntimeSupport.shouldRestartForNetwork("", "192.0.2.53", true));
-        assertTrue(FrpRuntimeSupport.shouldRestartForNetwork("192.0.2.53", "198.51.100.53", true));
-        assertFalse(FrpRuntimeSupport.shouldRestartForNetwork("192.0.2.53", "", false));
-        assertFalse(FrpRuntimeSupport.shouldRestartForNetwork("192.0.2.53", "192.0.2.53", true));
+        assertTrue(FrpRuntimeSupport.shouldRestartForNetwork("", "192.0.2.53", true, true));
+        assertTrue(FrpRuntimeSupport.shouldRestartForNetwork("192.0.2.53", "198.51.100.53", true, false));
+        assertTrue(FrpRuntimeSupport.shouldRestartForNetwork("192.0.2.53", "192.0.2.53", true, true));
+        assertFalse(FrpRuntimeSupport.shouldRestartForNetwork("192.0.2.53", "", false, true));
+        assertFalse(FrpRuntimeSupport.shouldRestartForNetwork("192.0.2.53", "192.0.2.53", true, false));
+    }
+
+    @Test
+    public void reconnectRequiresRepeatedFailuresOutsideStartupAndCooldown() {
+        assertFalse(FrpRuntimeSupport.shouldRecoverPublicFailure(1, 30_000L, 90_000L));
+        assertFalse(FrpRuntimeSupport.shouldRecoverPublicFailure(2, 1_000L, 90_000L));
+        assertFalse(FrpRuntimeSupport.shouldRecoverPublicFailure(2, 30_000L, 30_000L));
+        assertTrue(FrpRuntimeSupport.shouldRecoverPublicFailure(2, 30_000L, 90_000L));
+    }
+
+    @Test
+    public void onlyDnsFailuresJustifyChangingResolver() {
+        assertTrue(FrpRuntimeSupport.isDnsError("UnknownHostException: frp.example.test"));
+        assertTrue(FrpRuntimeSupport.isDnsError("dial tcp: lookup frp.example.test on 192.0.2.53:53: i/o timeout"));
+        assertTrue(FrpRuntimeSupport.isDnsError("no such host"));
+        assertFalse(FrpRuntimeSupport.isDnsError("SocketTimeoutException: timeout"));
+        assertFalse(FrpRuntimeSupport.isDnsError("connect: connection refused"));
     }
 
     @Test
@@ -76,8 +94,13 @@ public class FrpRuntimeSupportTest {
         assertTrue(FrpRuntimeSupport.isRecoverablePublicCheckError("SocketTimeoutException: timeout"));
         assertTrue(FrpRuntimeSupport.isRecoverablePublicCheckError("UnknownHostException: frp.example.test"));
         assertTrue(FrpRuntimeSupport.isRecoverablePublicCheckError("ConnectException: failed to connect"));
+        assertTrue(FrpRuntimeSupport.isRecoverablePublicCheckError("IOException: unexpected end of stream"));
         assertFalse(FrpRuntimeSupport.isRecoverablePublicCheckError("HTTP 401"));
         assertFalse(FrpRuntimeSupport.isRecoverablePublicCheckError("HTTP 404"));
+        assertFalse(FrpRuntimeSupport.isRecoverablePublicCheckError("HTTP 503"));
+        assertFalse(FrpRuntimeSupport.isRecoverablePublicCheckError("SSLHandshakeException: bad certificate"));
+        assertFalse(FrpRuntimeSupport.isRecoverablePublicCheckError("MalformedURLException: bad URL"));
+        assertFalse(FrpRuntimeSupport.isRecoverablePublicCheckError(""));
     }
 
     @Test

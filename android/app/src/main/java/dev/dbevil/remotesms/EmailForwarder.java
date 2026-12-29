@@ -5,6 +5,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.PowerManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -51,7 +52,13 @@ final class EmailForwarder {
 
     static void drainPending(Context context) {
         final Context appContext = context.getApplicationContext();
-        EXECUTOR.execute(() -> drainDue(appContext));
+        EXECUTOR.execute(() -> drainDue(appContext, 0));
+    }
+
+    static void onNetworkRestored(Context context) {
+        final Context appContext = context.getApplicationContext();
+        long restoredAt = System.currentTimeMillis();
+        EXECUTOR.execute(() -> drainDue(appContext, restoredAt));
     }
 
     private static void enqueue(Context context, EmailJob job) {
@@ -63,54 +70,67 @@ final class EmailForwarder {
         drainPending(context);
     }
 
-    private static void drainDue(Context context) {
-        Config.EmailConfig config = Config.emailConfig(context);
-        if (!config.isConfigured()) return;
-
-        boolean hasRemaining;
-        long retryAt;
-        synchronized (EmailForwarder.class) {
+    private static void drainDue(Context context, long restoredAt) {
+        for (int attempted = 0; attempted < MAX_SENDS_PER_DRAIN; attempted++) {
             long now = System.currentTimeMillis();
             JSONArray queue = readQueue(context);
-            JSONArray remaining = new JSONArray();
-            int sentOrAttempted = 0;
-            long nextRetryAt = 0;
-
+            long nextRetryAt = Long.MAX_VALUE;
+            int index = -1;
+            EmailJob selected = null;
             for (int i = 0; i < queue.length(); i++) {
                 JSONObject json = queue.optJSONObject(i);
                 if (json == null) continue;
                 EmailJob job = EmailJob.fromJson(json);
-                if (job.nextAttemptAt > now || sentOrAttempted >= MAX_SENDS_PER_DRAIN) {
-                    remaining.put(job.toJson());
-                    nextRetryAt = earliest(nextRetryAt, job.nextAttemptAt);
+                if (!EmailRetryPolicy.isDue(job.nextAttemptAt, job.networkFailureAt, restoredAt, now)) {
+                    nextRetryAt = Math.min(nextRetryAt, job.nextAttemptAt);
                     continue;
                 }
-                sentOrAttempted++;
-                try {
-                    send(config, job);
-                    AppLog.add(context, "email", "邮件已发送 attempts=" + (job.attempts + 1)
-                            + " source=" + clean(job.source)
-                            + " to=" + clean(config.recipientEmail)
-                            + " smtp=" + clean(config.smtpHost)
-                            + (job.sender.isEmpty() ? "" : " smsSender=" + mask(job.sender)));
-                } catch (Exception error) {
-                    job.attempts++;
-                    job.nextAttemptAt = now + EmailRetryPolicy.nextDelayMs(job.attempts);
-                    remaining.put(job.toJson());
-                    nextRetryAt = earliest(nextRetryAt, job.nextAttemptAt);
-                    AppLog.add(context, "email", "邮件发送失败，已加入重试队列 attempts=" + job.attempts
-                            + " source=" + clean(job.source)
-                            + " to=" + clean(config.recipientEmail)
-                            + " smtp=" + clean(config.smtpHost)
-                            + " nextRetryAt=" + job.nextAttemptAt
-                            + " error=" + errorText(error));
+                if (selected == null || job.attempts == 0) {
+                    selected = job;
+                    index = i;
+                    if (job.attempts == 0) break;
                 }
             }
-            writeQueue(context, remaining);
-            hasRemaining = remaining.length() > 0;
-            retryAt = nextRetryAt <= 0 ? now + EmailRetryPolicy.nextDelayMs(1) : nextRetryAt;
+            if (selected == null) {
+                if (nextRetryAt != Long.MAX_VALUE) scheduleRetry(context, nextRetryAt);
+                return;
+            }
+            Config.EmailConfig config = Config.emailConfig(context);
+            if (!config.isConfigured()) return;
+            PowerManager.WakeLock wakeLock = SmsSyncService.acquireWakeLock(context, "RemoteSms:email");
+            try {
+                deliver(context, config, selected, index);
+            } finally {
+                SmsSyncService.releaseWakeLock(wakeLock);
+            }
         }
-        if (hasRemaining) scheduleRetry(context, retryAt);
+        EXECUTOR.execute(() -> drainDue(context, restoredAt));
+    }
+
+    private static void deliver(Context context, Config.EmailConfig config, EmailJob job, int index) {
+        Exception failure = null;
+        long startedAt = System.currentTimeMillis();
+        job.attempts++;
+        try {
+            send(config, job);
+        } catch (Exception error) {
+            failure = error;
+            // A network change can arrive while the old SMTP socket is still timing out.
+            job.networkFailureAt = EmailRetryPolicy.isNetworkFailure(error) ? startedAt : 0;
+            job.nextAttemptAt = System.currentTimeMillis() + EmailRetryPolicy.nextDelayMs(job.attempts);
+        }
+        // Only this single worker removes jobs. Enqueues during SMTP can only append.
+        synchronized (EmailForwarder.class) {
+            JSONArray current = readQueue(context);
+            current.remove(index);
+            if (failure != null) current.put(job.toJson());
+            writeQueue(context, current);
+        }
+        AppLog.add(context, "email", (failure == null ? "邮件已发送" : "邮件发送失败，已加入重试队列")
+                + " attempts=" + job.attempts
+                + " elapsedMs=" + Math.max(0L, System.currentTimeMillis() - job.createdAt)
+                + " source=" + clean(job.source)
+                + (failure == null ? "" : " nextRetryAt=" + job.nextAttemptAt + " error=" + errorText(failure)));
     }
 
     private static void send(Config.EmailConfig config, EmailJob job) throws Exception {
@@ -122,6 +142,7 @@ final class EmailForwarder {
         properties.put("mail.smtp.connectiontimeout", "15000");
         properties.put("mail.smtp.timeout", "20000");
         properties.put("mail.smtp.writetimeout", "20000");
+        properties.put("mail.smtp.quitwait", "false");
         properties.put("mail.smtp.auth", String.valueOf(!username.isEmpty() || !config.smtpPassword.isEmpty()));
         if ("starttls".equals(config.smtpSecurity)) {
             properties.put("mail.smtp.starttls.enable", "true");
@@ -157,9 +178,13 @@ final class EmailForwarder {
             int flags = PendingIntent.FLAG_UPDATE_CURRENT
                     | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
             PendingIntent pendingIntent = PendingIntent.getBroadcast(context, 8603, intent, flags);
-            long at = Math.max(System.currentTimeMillis() + 5_000L, triggerAt);
+            long at = Math.max(System.currentTimeMillis(), triggerAt);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pendingIntent);
+                try {
+                    alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pendingIntent);
+                } catch (SecurityException denied) {
+                    alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pendingIntent);
+                }
             } else {
                 alarm.set(AlarmManager.RTC_WAKEUP, at, pendingIntent);
             }
@@ -180,30 +205,18 @@ final class EmailForwarder {
         Config.prefs(context).edit().putString(KEY_PENDING_EMAILS, queue.toString()).apply();
     }
 
-    private static long earliest(long current, long candidate) {
-        if (candidate <= 0) return current;
-        if (current <= 0) return candidate;
-        return Math.min(current, candidate);
-    }
-
     private static String subjectForSender(String senderValue) {
         String sender = senderValue == null || senderValue.trim().isEmpty() ? "未知号码" : senderValue.trim();
         return "短信转发 - " + sender;
     }
 
     private static String errorText(Exception error) {
-        if (error == null) return "unknown";
-        String message = error.getMessage();
-        return clean(message == null || message.trim().isEmpty() ? error.toString() : message);
+        Throwable cause = error.getCause();
+        return error.getClass().getSimpleName() + (cause == null ? "" : "/" + cause.getClass().getSimpleName());
     }
 
     private static String clean(String value) {
         return value == null ? "" : value.replace('\n', ' ').replace('\r', ' ').trim();
-    }
-
-    private static String mask(String value) {
-        if (value == null || value.length() <= 4) return String.valueOf(value);
-        return "***" + value.substring(value.length() - 4);
     }
 
     private static final class EmailJob {
@@ -215,6 +228,7 @@ final class EmailForwarder {
         final long createdAt;
         int attempts;
         long nextAttemptAt;
+        long networkFailureAt;
 
         private EmailJob(String id, String source, String sender, String subject, String body,
                          long createdAt, int attempts, long nextAttemptAt) {
@@ -254,13 +268,14 @@ final class EmailForwarder {
                 json.put("createdAt", createdAt);
                 json.put("attempts", attempts);
                 json.put("nextAttemptAt", nextAttemptAt);
+                json.put("networkFailureAt", networkFailureAt);
             } catch (Exception ignored) {
             }
             return json;
         }
 
         static EmailJob fromJson(JSONObject json) {
-            return new EmailJob(
+            EmailJob job = new EmailJob(
                     json.optString("id", ""),
                     json.optString("source", ""),
                     json.optString("sender", ""),
@@ -270,6 +285,8 @@ final class EmailForwarder {
                     json.optInt("attempts", 0),
                     json.optLong("nextAttemptAt", 0)
             );
+            job.networkFailureAt = json.optLong("networkFailureAt", 0);
+            return job;
         }
     }
 }

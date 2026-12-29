@@ -10,6 +10,8 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -18,6 +20,8 @@ final class LocalMessageStore {
     private static final String FILE_NAME = "messages.jsonl";
     private static final int MAX_MESSAGES = 500;
     private static final long INCOMING_DUPLICATE_WINDOW_MS = 10_000L;
+    private static final Comparator<JSONObject> NEWEST_FIRST =
+            (a, b) -> Long.compare(b.optLong("receivedAt"), a.optLong("receivedAt"));
 
     private LocalMessageStore() {
     }
@@ -36,7 +40,7 @@ final class LocalMessageStore {
             json.put("direction", "incoming");
             json.put("status", "received");
             messages.add(json);
-            messages.sort((a, b) -> Long.compare(b.optLong("receivedAt"), a.optLong("receivedAt")));
+            Collections.sort(messages, NEWEST_FIRST);
             if (messages.size() > MAX_MESSAGES) {
                 messages = new ArrayList<>(messages.subList(0, MAX_MESSAGES));
             }
@@ -207,7 +211,7 @@ final class LocalMessageStore {
             }
         }
         if (changed) writeObjects(context, messages);
-        messages.sort((a, b) -> Long.compare(b.optLong("receivedAt"), a.optLong("receivedAt")));
+        Collections.sort(messages, NEWEST_FIRST);
         return messages;
     }
 
@@ -264,7 +268,7 @@ final class LocalMessageStore {
     private static void addObject(Context context, JSONObject json) throws Exception {
         List<JSONObject> messages = readObjects(context);
         messages.add(json);
-        messages.sort((a, b) -> Long.compare(b.optLong("receivedAt"), a.optLong("receivedAt")));
+        Collections.sort(messages, NEWEST_FIRST);
         if (messages.size() > MAX_MESSAGES) {
             messages = new ArrayList<>(messages.subList(0, MAX_MESSAGES));
         }

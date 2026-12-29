@@ -38,11 +38,10 @@ final class FrpRuntimeSupport {
         String lower = clean(line).toLowerCase(Locale.US);
         return lower.contains("network is unreachable")
                 || lower.contains("no route to host")
-                || lower.contains("no such host")
-                || lower.contains("temporary failure in name resolution")
-                || lower.contains("unable to resolve host")
+                || isDnsError(lower)
                 || lower.contains("connection refused")
                 || lower.contains("connection reset")
+                || lower.contains("unexpected end of stream")
                 || lower.contains("i/o timeout")
                 || lower.contains("timed out")
                 || lower.contains("timeout");
@@ -53,9 +52,23 @@ final class FrpRuntimeSupport {
         return Math.min(MAX_RETRY_DELAY_MS, BASE_RETRY_DELAY_MS << exponent);
     }
 
-    static boolean shouldRestartForNetwork(String activeDns, String currentDns, boolean networkAvailable) {
-        if (!networkAvailable || clean(currentDns).isEmpty()) return false;
-        return !clean(currentDns).equals(clean(activeDns));
+    static boolean shouldRestartForNetwork(String activeDns, String currentDns, boolean networkAvailable,
+                                           boolean networkChanged) {
+        return networkAvailable && (networkChanged
+                || (!clean(currentDns).isEmpty() && !clean(currentDns).equals(clean(activeDns))));
+    }
+
+    static boolean shouldRecoverPublicFailure(int failures, long sinceStartOrConnectMs, long sinceRecoveryMs) {
+        return failures >= 2 && sinceStartOrConnectMs >= 10_000L && sinceRecoveryMs >= 60_000L;
+    }
+
+    static boolean isDnsError(String error) {
+        String lower = clean(error).toLowerCase(Locale.US);
+        return lower.contains("unknownhostexception")
+                || lower.contains("no such host")
+                || lower.contains("temporary failure in name resolution")
+                || lower.contains("unable to resolve host")
+                || lower.contains("lookup ");
     }
 
     static String nextDnsAfterFailure(String currentDns, String systemDns, String[] fallbackDnsServers) {
@@ -83,19 +96,13 @@ final class FrpRuntimeSupport {
 
     static boolean isRecoverablePublicCheckError(String error) {
         String lower = clean(error).toLowerCase(Locale.US);
-        if (lower.isEmpty()) return true;
-        if (lower.startsWith("http 4")) return false;
-        return lower.contains("timeout")
-                || lower.contains("unknownhost")
-                || lower.contains("no such host")
+        if (lower.startsWith("http ") || lower.startsWith("ssl")) return false;
+        return isTransientNetworkError(lower)
                 || lower.contains("connectexception")
                 || lower.contains("failed to connect")
-                || lower.contains("connection refused")
-                || lower.contains("connection reset")
-                || lower.contains("network is unreachable")
-                || lower.contains("no route to host")
-                || lower.contains("ssl")
-                || !lower.startsWith("http ");
+                || lower.startsWith("socketexception")
+                || lower.startsWith("noroutetohostexception")
+                || lower.startsWith("eofexception");
     }
 
     static boolean isProcessAlive(Process process) {
@@ -121,11 +128,7 @@ final class FrpRuntimeSupport {
         if (lower.contains("network is unreachable") || lower.contains("no route to host")) {
             return "network-unreachable";
         }
-        if (lower.contains("no such host")
-                || lower.contains("temporary failure in name resolution")
-                || lower.contains("unable to resolve host")) {
-            return "dns-resolution";
-        }
+        if (isDnsError(lower)) return "dns-resolution";
         if (lower.contains("connection refused")) return "connection-refused";
         if (lower.contains("connection reset")) return "connection-reset";
         if (lower.contains("i/o timeout") || lower.contains("timed out") || lower.contains("timeout")) {

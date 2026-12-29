@@ -98,7 +98,7 @@ final class Config {
         if (value.isEmpty() || isLocalUrl(value)) return false;
         SharedPreferences prefs = prefs(context);
         String current = clean(prefs.getString(KEY_PUBLIC_URL, ""));
-        if (value.equals(current)) return false;
+        if (!current.isEmpty()) return false;
         prefs.edit().putString(KEY_PUBLIC_URL, value).apply();
         return true;
     }
