@@ -44,11 +44,12 @@ public class SmsReceiver extends BroadcastReceiver {
         if (body.length() == 0) return;
 
         SmsPayload payload = new SmsPayload(sender, body.toString(), receivedAt, simSlot);
-        boolean added = LocalMessageStore.add(context.getApplicationContext(), payload);
-        if (added) {
-            EmailForwarder.forwardIncoming(context.getApplicationContext(), payload, "receiver");
-        }
-        AppLog.add(context, "sms", "收到短信，触发服务健康检查 sender=" + mask(sender));
+        LocalMessageStore.add(context.getApplicationContext(), payload);
+        EmailForwarder.forwardIncoming(context.getApplicationContext(), payload, "receiver");
+        AppLog.add(context, "sms", "收到短信 id=" + EmailForwarder.incomingJobId(payload)
+                + " receivedAt=" + payload.receivedAt
+                + " sender=" + mask(sender)
+                + " 触发服务健康检查");
         SmsSyncService.startAfterSms(context.getApplicationContext());
     }
 

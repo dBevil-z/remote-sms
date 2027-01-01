@@ -1,6 +1,8 @@
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -9,6 +11,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 public final class SmsBridge {
     private static final int PORT = 8790;
@@ -28,8 +31,8 @@ public final class SmsBridge {
 
     private static void handle(Socket socket) {
         try (Socket closeable = socket) {
-            BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-            String line = reader.readLine();
+            InputStream input = socket.getInputStream();
+            String line = readLine(input);
             if (line != null && line.startsWith("GET /health ")) {
                 write(socket, 200, "{\"ok\":true}");
                 return;
@@ -40,23 +43,27 @@ public final class SmsBridge {
             }
 
             int contentLength = 0;
-            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+            while ((line = readLine(input)) != null && !line.isEmpty()) {
                 int colon = line.indexOf(':');
                 if (colon > 0 && "content-length".equalsIgnoreCase(line.substring(0, colon))) {
                     contentLength = Integer.parseInt(line.substring(colon + 1).trim());
                 }
             }
 
-            char[] chars = new char[contentLength];
+            byte[] bytes = new byte[contentLength];
             int read = 0;
             while (read < contentLength) {
-                int count = reader.read(chars, read, contentLength - read);
+                int count = input.read(bytes, read, contentLength - read);
                 if (count < 0) break;
                 read += count;
             }
 
-            JSONObject request = new JSONObject(new String(chars, 0, read));
-            int subId = request.optInt("subscriptionId", 6);
+            JSONObject request = new JSONObject(new String(bytes, 0, read, StandardCharsets.UTF_8));
+            int subId = request.optInt("subscriptionId", -1);
+            if (subId <= 0) {
+                write(socket, 400, "{\"ok\":false,\"error\":\"没有有效的 SIM subscriptionId\"}");
+                return;
+            }
             String recipient = request.optString("recipient", "").trim();
             String body = request.optString("body", "");
             if (recipient.isEmpty() || body.trim().isEmpty()) {
@@ -78,14 +85,26 @@ public final class SmsBridge {
         }
     }
 
+    private static String readLine(InputStream input) throws Exception {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        int value;
+        while ((value = input.read()) != -1) {
+            if (value == '\n') break;
+            if (value != '\r') line.write(value);
+        }
+        if (value == -1 && line.size() == 0) return null;
+        return line.toString("UTF-8");
+    }
+
     private static ProcessResult send(int subId, String recipient, String body) throws Exception {
         List<String> command = new ArrayList<>();
         command.add("service");
         command.add("call");
         command.add("isms");
-        command.add("6");
+        // Android 8.1 exposes the shell-safe send method as transaction 7.
+        command.add("7");
         command.add("i32");
-        command.add(String.valueOf(subId > 0 ? subId : 6));
+        command.add(String.valueOf(subId));
         command.add("s16");
         command.add("dev.dbevil.remotesms");
         command.add("s16");
@@ -102,6 +121,10 @@ public final class SmsBridge {
         command.add("1");
 
         Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        if (!process.waitFor(10, TimeUnit.SECONDS)) {
+            process.destroy();
+            return new ProcessResult(124, "service call timeout");
+        }
         StringBuilder output = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
@@ -109,7 +132,7 @@ public final class SmsBridge {
                 output.append(line).append('\n');
             }
         }
-        return new ProcessResult(process.waitFor(), output.toString().trim());
+        return new ProcessResult(process.exitValue(), output.toString().trim());
     }
 
     private static void write(Socket socket, int status, String body) throws Exception {

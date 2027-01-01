@@ -201,6 +201,8 @@ final class DeviceStatus {
         json.put("requiresSendBridge", SmsSendService.requiresShellBridge());
         json.put("sendBridgeHint", SmsSendService.requiresShellBridge() ? SmsSendService.shellBridgeStartHint() : "");
         json.put("batteryOptimizationsIgnored", ignoresBatteryOptimizations(context));
+        json.put("powerSaving", Config.powerSaving(context));
+        json.put("emailConfigured", Config.emailConfig(context).isConfigured());
         json.put("service", SmsSyncService.stateSnapshot());
         json.put("frpTunnel", FrpClient.snapshot(context));
         return json;

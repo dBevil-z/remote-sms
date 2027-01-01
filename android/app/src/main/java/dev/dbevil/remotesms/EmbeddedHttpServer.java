@@ -211,6 +211,9 @@ final class EmbeddedHttpServer {
                             request.optString("frpAuthToken", current.authToken),
                             request.optString("frpRemotePort", current.remotePort)
                     ));
+                    if (request.has("powerSaving")) {
+                        Config.setPowerSaving(context, request.optBoolean("powerSaving", true));
+                    }
                     AppLog.add(context, "config", "网页配置已更新");
                 }
                 try {

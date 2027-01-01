@@ -27,7 +27,9 @@ final class EmailForwarder {
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
     static final String ACTION_EMAIL_RETRY = "dev.dbevil.remotesms.EMAIL_RETRY";
     private static final String KEY_PENDING_EMAILS = "pending_email_jobs";
+    private static final String KEY_SENT_EMAIL_IDS = "sent_email_ids";
     private static final int MAX_SENDS_PER_DRAIN = 3;
+    private static final int MAX_SENT_EMAIL_IDS = 500;
 
     private EmailForwarder() {
     }
@@ -35,10 +37,29 @@ final class EmailForwarder {
     static void forwardIncoming(Context context, SmsPayload payload, String source) {
         final Context appContext = context.getApplicationContext();
         final Config.EmailConfig config = Config.emailConfig(appContext);
-        if (!config.isConfigured()) {
-            return;
+        EmailJob job = EmailJob.incoming(payload, source);
+        int queueDepth;
+        synchronized (EmailForwarder.class) {
+            if (hasSent(appContext, job.id)) {
+                AppLog.add(appContext, "email", "邮件任务已去重 id=" + job.id + " reason=sent");
+                return;
+            }
+            JSONArray queue = readQueue(appContext);
+            if (containsJob(queue, job.id)) {
+                AppLog.add(appContext, "email", "邮件任务已去重 id=" + job.id + " reason=queued");
+                return;
+            }
+            queue.put(job.toJson());
+            queueDepth = queue.length();
+            writeQueue(appContext, queue);
         }
-        enqueue(appContext, EmailJob.incoming(payload, source));
+        AppLog.add(appContext, "email", "邮件已入队 id=" + job.id
+                + " source=" + clean(source)
+                + " smsReceivedAt=" + job.receivedAt
+                + " queuedAt=" + job.createdAt
+                + " queueDepth=" + queueDepth
+                + " smtpConfigured=" + config.isConfigured());
+        if (config.isConfigured()) drainPending(appContext);
     }
 
     static void forwardLowBattery(Context context, int level, boolean charging) {
@@ -73,7 +94,7 @@ final class EmailForwarder {
     private static void drainDue(Context context, long restoredAt) {
         for (int attempted = 0; attempted < MAX_SENDS_PER_DRAIN; attempted++) {
             long now = System.currentTimeMillis();
-            JSONArray queue = readQueue(context);
+            JSONArray queue = removeSentJobs(context, readQueue(context));
             long nextRetryAt = Long.MAX_VALUE;
             int index = -1;
             EmailJob selected = null;
@@ -126,10 +147,19 @@ final class EmailForwarder {
             if (failure != null) current.put(job.toJson());
             writeQueue(context, current);
         }
+        if (failure == null) markSent(context, job.id);
+        long finishedAt = System.currentTimeMillis();
         AppLog.add(context, "email", (failure == null ? "邮件已发送" : "邮件发送失败，已加入重试队列")
-                + " attempts=" + job.attempts
-                + " elapsedMs=" + Math.max(0L, System.currentTimeMillis() - job.createdAt)
+                + " id=" + job.id
                 + " source=" + clean(job.source)
+                + " smsReceivedAt=" + job.receivedAt
+                + " queuedAt=" + job.createdAt
+                + " sendStartedAt=" + startedAt
+                + " transportReturnedAt=" + finishedAt
+                + " queueWaitMs=" + Math.max(0L, startedAt - job.createdAt)
+                + " transportMs=" + Math.max(0L, finishedAt - startedAt)
+                + " totalMs=" + (job.receivedAt > 0 ? Math.max(0L, finishedAt - job.receivedAt) : -1L)
+                + " attempts=" + job.attempts
                 + (failure == null ? "" : " nextRetryAt=" + job.nextAttemptAt + " error=" + errorText(failure)));
     }
 
@@ -205,9 +235,59 @@ final class EmailForwarder {
         Config.prefs(context).edit().putString(KEY_PENDING_EMAILS, queue.toString()).apply();
     }
 
+    private static JSONArray removeSentJobs(Context context, JSONArray queue) {
+        boolean changed = false;
+        for (int i = queue.length() - 1; i >= 0; i--) {
+            JSONObject item = queue.optJSONObject(i);
+            if (item != null && hasSent(context, item.optString("id"))) {
+                queue.remove(i);
+                changed = true;
+            }
+        }
+        if (changed) writeQueue(context, queue);
+        return queue;
+    }
+
+    private static boolean containsJob(JSONArray queue, String id) {
+        for (int i = 0; i < queue.length(); i++) {
+            JSONObject item = queue.optJSONObject(i);
+            if (item != null && id.equals(item.optString("id"))) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasSent(Context context, String id) {
+        try {
+            JSONArray sent = new JSONArray(Config.prefs(context).getString(KEY_SENT_EMAIL_IDS, "[]"));
+            for (int i = 0; i < sent.length(); i++) {
+                if (id.equals(sent.optString(i))) return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static void markSent(Context context, String id) {
+        if (!id.startsWith("sms:")) return;
+        synchronized (EmailForwarder.class) {
+            try {
+                JSONArray sent = new JSONArray(Config.prefs(context).getString(KEY_SENT_EMAIL_IDS, "[]"));
+                if (hasSent(context, id)) return;
+                sent.put(id);
+                while (sent.length() > MAX_SENT_EMAIL_IDS) sent.remove(0);
+                Config.prefs(context).edit().putString(KEY_SENT_EMAIL_IDS, sent.toString()).apply();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     private static String subjectForSender(String senderValue) {
         String sender = senderValue == null || senderValue.trim().isEmpty() ? "未知号码" : senderValue.trim();
         return "短信转发 - " + sender;
+    }
+
+    static String incomingJobId(SmsPayload payload) {
+        return "sms:" + payload.id;
     }
 
     private static String errorText(Exception error) {
@@ -225,18 +305,20 @@ final class EmailForwarder {
         final String sender;
         final String subject;
         final String body;
+        final long receivedAt;
         final long createdAt;
         int attempts;
         long nextAttemptAt;
         long networkFailureAt;
 
         private EmailJob(String id, String source, String sender, String subject, String body,
-                         long createdAt, int attempts, long nextAttemptAt) {
+                         long receivedAt, long createdAt, int attempts, long nextAttemptAt) {
             this.id = clean(id);
             this.source = clean(source);
             this.sender = clean(sender);
             this.subject = clean(subject);
             this.body = body == null ? "" : body;
+            this.receivedAt = Math.max(0, receivedAt);
             this.createdAt = createdAt;
             this.attempts = Math.max(0, attempts);
             this.nextAttemptAt = Math.max(0, nextAttemptAt);
@@ -245,16 +327,16 @@ final class EmailForwarder {
         static EmailJob incoming(SmsPayload payload, String source) {
             String sender = payload.sender == null ? "" : payload.sender;
             String body = payload.body == null ? "" : payload.body;
-            String id = "sms:" + payload.id;
+            String id = incomingJobId(payload);
             return new EmailJob(id, source, sender, subjectForSender(sender), body,
-                    System.currentTimeMillis(), 0, 0);
+                    payload.receivedAt, System.currentTimeMillis(), 0, 0);
         }
 
         static EmailJob lowBattery(int level, boolean charging) {
             String body = "设备电量低于 20%。\n\n当前电量：" + level + "%\n充电状态："
                     + (charging ? "充电中" : "未充电") + "\n时间：" + new Date();
             return new EmailJob("battery:" + System.currentTimeMillis(), "battery", "",
-                    "短信接收助手电量低：" + level + "%", body, System.currentTimeMillis(), 0, 0);
+                    "短信接收助手电量低：" + level + "%", body, 0, System.currentTimeMillis(), 0, 0);
         }
 
         JSONObject toJson() {
@@ -265,6 +347,7 @@ final class EmailForwarder {
                 json.put("sender", sender);
                 json.put("subject", subject);
                 json.put("body", body);
+                json.put("receivedAt", receivedAt);
                 json.put("createdAt", createdAt);
                 json.put("attempts", attempts);
                 json.put("nextAttemptAt", nextAttemptAt);
@@ -281,6 +364,7 @@ final class EmailForwarder {
                     json.optString("sender", ""),
                     json.optString("subject", "短信接收助手通知"),
                     json.optString("body", ""),
+                    json.optLong("receivedAt", 0),
                     json.optLong("createdAt", System.currentTimeMillis()),
                     json.optInt("attempts", 0),
                     json.optLong("nextAttemptAt", 0)

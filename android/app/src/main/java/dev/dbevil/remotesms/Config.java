@@ -13,6 +13,7 @@ final class Config {
     static final String PREFS = "remote_sms";
     static final String KEY_TOKEN = "token";
     static final String KEY_LAST_SMS_DATE = "last_sms_date";
+    static final String KEY_POWER_SAVING = "power_saving";
     private static final String KEY_PUBLIC_URL = "public_url";
     private static final String KEY_FRP_SERVER_ADDR = "frp_server_addr";
     private static final String KEY_FRP_SERVER_PORT = "frp_server_port";
@@ -45,6 +46,14 @@ final class Config {
 
     static void setToken(Context context, String token) {
         prefs(context).edit().putString(KEY_TOKEN, token).apply();
+    }
+
+    static boolean powerSaving(Context context) {
+        return prefs(context).getBoolean(KEY_POWER_SAVING, true);
+    }
+
+    static void setPowerSaving(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_POWER_SAVING, enabled).apply();
     }
 
     static FrpConfig frpConfig(Context context) {
@@ -120,6 +129,7 @@ final class Config {
         json.put("recipientEmail", email.recipientEmail);
         json.put("hasSmtpPassword", !email.smtpPassword.isEmpty());
         json.put("emailConfigured", email.isConfigured());
+        json.put("powerSaving", powerSaving(context));
         return json;
     }
 

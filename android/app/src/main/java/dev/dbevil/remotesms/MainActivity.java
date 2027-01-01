@@ -65,7 +65,7 @@ public class MainActivity extends Activity {
         root.addView(title, matchWrap(0, 0, 0, 4));
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("本机接收短信，并通过 8787 端口提供网页查看");
+        subtitle.setText("设备状态、短信和邮件，一页看清");
         subtitle.setTextSize(14);
         subtitle.setTextColor(Color.rgb(91, 106, 110));
         root.addView(subtitle, matchWrap(0, 0, 0, 16));
@@ -77,6 +77,21 @@ public class MainActivity extends Activity {
         status.setPadding(dp(16), dp(14), dp(16), dp(14));
         status.setBackground(cardBackground());
         root.addView(status, matchWrap(0, 0, 0, 16));
+
+        LinearLayout powerCard = settingCard("运行策略", "默认省电优先，不长期锁住 Wi-Fi。需要随时在线时再切换为持续在线。省电优先可能让深度待机中的远程入口延迟恢复。");
+        boolean powerSaving = Config.powerSaving(this);
+        Button power = actionButton(powerSaving ? "省电优先 · 已开启" : "持续在线 · 已开启", powerSaving);
+        power.setOnClickListener(v -> {
+            boolean enabled = !Config.powerSaving(this);
+            Config.setPowerSaving(this, enabled);
+            SmsSyncService.requestHealthCheck(this);
+            power.setText(enabled ? "省电优先 · 已开启" : "持续在线 · 已开启");
+            power.setBackground(buttonBackground(enabled));
+            updateStatus();
+            Toast.makeText(this, enabled ? "已切换为省电优先" : "已切换为持续在线，耗电会增加", Toast.LENGTH_SHORT).show();
+        });
+        powerCard.addView(power, matchWrap(0, dp(10), 0, 0));
+        root.addView(powerCard, matchWrap(0, 0, 0, 12));
 
         LinearLayout primaryActions = new LinearLayout(this);
         primaryActions.setOrientation(LinearLayout.HORIZONTAL);
@@ -90,7 +105,7 @@ public class MainActivity extends Activity {
         });
         primaryActions.addView(start, rowButtonParams(0, dp(5)));
 
-        Button settings = actionButton("访问设置", false);
+        Button settings = actionButton("连接和邮件", false);
         settings.setOnClickListener(v -> showConfigDialog());
         primaryActions.addView(settings, rowButtonParams(dp(5), 0));
 
@@ -102,46 +117,45 @@ public class MainActivity extends Activity {
         permissions.setOnClickListener(v -> requestSmsPermissions());
         secondaryActions.addView(permissions, rowButtonParams(0, dp(5)));
 
-        Button battery = actionButton("省电设置", false);
+        Button battery = actionButton("系统省电", false);
         battery.setOnClickListener(v -> openBatterySettings());
         secondaryActions.addView(battery, rowButtonParams(dp(5), 0));
 
-        Button defaultSms = actionButton("设为默认短信应用", false);
-        defaultSms.setOnClickListener(v -> requestDefaultSmsApp());
-        root.addView(defaultSms, matchWrap(0, 0, 0, 10));
+        LinearLayout serviceActions = new LinearLayout(this);
+        serviceActions.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(serviceActions, matchWrap(0, 0, 0, 10));
 
-        Button bridge = actionButton("检查发送桥", false);
+        Button defaultSms = actionButton("默认短信应用", false);
+        defaultSms.setOnClickListener(v -> requestDefaultSmsApp());
+        serviceActions.addView(defaultSms, rowButtonParams(0, dp(5)));
+
+        Button bridge = actionButton("发送桥诊断", false);
         bridge.setOnClickListener(v -> {
             refreshBridgeStatus();
             showBridgeHelpDialog();
         });
-        root.addView(bridge, matchWrap(0, 0, 0, 10));
+        serviceActions.addView(bridge, rowButtonParams(dp(5), 0));
 
-        Button frpRestart = actionButton("重启 frp 隧道", false);
+        LinearLayout maintenanceActions = new LinearLayout(this);
+        maintenanceActions.setOrientation(LinearLayout.HORIZONTAL);
+        root.addView(maintenanceActions, matchWrap(0, 0, 0, 10));
+
+        Button frpRestart = actionButton("重启远程隧道", false);
         frpRestart.setOnClickListener(v -> {
             FrpClient.restart(this, "手动重启");
             updateStatus();
             Toast.makeText(this, "正在重启 frp 隧道", Toast.LENGTH_SHORT).show();
         });
-        root.addView(frpRestart, matchWrap(0, 0, 0, 10));
+        maintenanceActions.addView(frpRestart, rowButtonParams(0, dp(5)));
 
-        Button logs = actionButton("查看日志", false);
+        Button logs = actionButton("运行日志", false);
         logs.setOnClickListener(v -> showLogsDialog());
-        root.addView(logs, matchWrap(0, 0, 0, 10));
+        maintenanceActions.addView(logs, rowButtonParams(dp(5), 0));
 
-        Button test = actionButton("写入测试短信", false);
+        Button test = actionButton("测试邮件链路", false);
         test.setOnClickListener(v -> {
-            SmsPayload payload = new SmsPayload(
-                    "短信接收助手测试",
-                    "来自本机的测试短信：" + Config.deviceId(this),
-                    System.currentTimeMillis(),
-                    -1
-            );
-            boolean added = LocalMessageStore.add(getApplicationContext(), payload);
-            if (added) {
-                EmailForwarder.forwardIncoming(getApplicationContext(), payload, "manual-test");
-            }
-            Toast.makeText(this, added ? "测试短信已保存，并尝试转发邮件" : "测试短信重复，未重新写入", Toast.LENGTH_SHORT).show();
+            startActivity(new Intent(this, DebugSendActivity.class));
+            Toast.makeText(this, "已加入测试短信并尝试发邮件", Toast.LENGTH_SHORT).show();
         });
         root.addView(test, matchWrap(0, 0, 0, 0));
 
@@ -584,24 +598,13 @@ public class MainActivity extends Activity {
     private void updateStatus() {
         Config.FrpConfig frp = Config.frpConfig(this);
         Config.EmailConfig email = Config.emailConfig(this);
-        String publicUrl = frp.publicUrl.isEmpty() ? "未配置" : frp.publicUrl;
-        String frpStatus = frp.serverAddr.isEmpty()
-                ? "未配置"
-                : frp.serverAddr + (frp.remotePort.isEmpty() ? "" : ":" + frp.remotePort);
-        String emailStatus = email.isConfigured()
-                ? email.senderEmail + " -> " + email.recipientEmail + " (" + email.smtpHost + ":" + email.portValue() + ", " + email.smtpSecurity + ")"
-                : "未配置完整";
-        status.setText("设备 ID：" + Config.deviceId(this)
-                + "\n短信权限：" + (hasSmsPermissions() ? "已授权，可以接收短信" : "未授权，请先授权")
-                + "\n默认短信应用：" + (isDefaultSmsApp() ? "是" : "否，发送可能被系统拦截")
-                + "\n网页服务：打开软件后自动启动"
-                + "\n发送桥：" + bridgeStatusText()
-                + "\n邮件转发：" + emailStatus
-                + "\nfrp 配置：" + frpStatus
-                + "\nfrp 隧道：" + frpTunnelStatusText()
-                + "\n网页端口：8787"
-                + "\n本地记录：" + LocalMessageStore.list(this, 500).length() + " 条"
-                + "\n公开入口：" + publicUrl);
+        status.setText("当前模式：" + (Config.powerSaving(this) ? "省电优先" : "持续在线")
+                + "\n短信接收：" + (hasSmsPermissions() ? "权限已授权" : "需要授权")
+                + " · 默认短信应用：" + (isDefaultSmsApp() ? "是" : "否")
+                + "\n短信发送桥：" + bridgeStatusText()
+                + "\n邮件转发：" + (email.isConfigured() ? "已配置，收到短信会自动排队发送" : "配置不完整")
+                + "\n远程隧道：" + frpTunnelStatusText()
+                + "\n本地记录：" + LocalMessageStore.list(this, 500).length() + " 条 · 网页端口 8787");
     }
 
     private void openBatterySettings() {

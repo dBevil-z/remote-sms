@@ -73,31 +73,35 @@ final class SmsSendService {
             throw new IllegalArgumentException("短信内容不能为空");
         }
 
-        SmsManager manager = subscriptionId > 0
-                ? SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
+        int effectiveSubscriptionId = resolveSubscriptionId(context, subscriptionId);
+        if (requiresShellBridge() && effectiveSubscriptionId <= 0) {
+            throw new IllegalStateException("没有可用的 SIM，无法启动短信发送");
+        }
+        SmsManager manager = effectiveSubscriptionId > 0
+                ? SmsManager.getSmsManagerForSubscriptionId(effectiveSubscriptionId)
                 : SmsManager.getDefault();
         ArrayList<String> parts = manager.divideMessage(body);
-        int simSlot = simSlotForSubscription(context, subscriptionId);
-        JSONObject record = LocalMessageStore.addOutgoing(context, normalizedRecipient, body, subscriptionId, simSlot, parts.size());
+        int simSlot = simSlotForSubscription(context, effectiveSubscriptionId);
+        JSONObject record = LocalMessageStore.addOutgoing(context, normalizedRecipient, body, effectiveSubscriptionId, simSlot, parts.size());
         String messageId = record.optString("id");
         Log.i(TAG, "send requested id=" + messageId
                 + " recipient=" + maskRecipient(normalizedRecipient)
-                + " subscriptionId=" + subscriptionId
+                + " subscriptionId=" + effectiveSubscriptionId
                 + " simSlot=" + simSlot
                 + " parts=" + parts.size());
         AppLog.add(context, "send", "请求发送 id=" + messageId
                 + " recipient=" + maskRecipient(normalizedRecipient)
-                + " subId=" + subscriptionId
+                + " subId=" + effectiveSubscriptionId
                 + " simSlot=" + simSlot
                 + " parts=" + parts.size());
-        if (sendViaShellBridge(context, messageId, subscriptionId, normalizedRecipient, body)) {
+        if (sendViaShellBridge(context, messageId, effectiveSubscriptionId, normalizedRecipient, body)) {
             JSONObject response = new JSONObject();
             response.put("ok", true);
             response.put("parts", parts.size());
-            response.put("subscriptionId", subscriptionId);
+            response.put("subscriptionId", effectiveSubscriptionId);
             response.put("messageId", messageId);
             response.put("status", "submitted");
-            response.put("statusText", "已通过发送桥提交到系统");
+            response.put("statusText", "发送桥已提交，等待手机回执");
             return response;
         }
 
@@ -121,7 +125,7 @@ final class SmsSendService {
         JSONObject response = new JSONObject();
         response.put("ok", true);
         response.put("parts", parts.size());
-        response.put("subscriptionId", subscriptionId);
+        response.put("subscriptionId", effectiveSubscriptionId);
         response.put("messageId", messageId);
         response.put("status", "submitted");
         response.put("statusText", "已提交到系统发送");
@@ -140,6 +144,21 @@ final class SmsSendService {
     static String deliveryText(int resultCode) {
         if (resultCode == Activity.RESULT_OK) return "已送达";
         return "送达状态异常：错误码 " + resultCode;
+    }
+
+    static int resolveSubscriptionId(Context context, int requestedId) {
+        if (requestedId > 0) return requestedId;
+        try {
+            int defaultId = SubscriptionManager.getDefaultSmsSubscriptionId();
+            if (defaultId > 0) return defaultId;
+            SubscriptionManager manager = (SubscriptionManager) context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+            if (manager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                List<SubscriptionInfo> infos = manager.getActiveSubscriptionInfoList();
+                if (infos != null && infos.size() == 1) return infos.get(0).getSubscriptionId();
+            }
+        } catch (Exception ignored) {
+        }
+        return -1;
     }
 
     private static int simSlotForSubscription(Context context, int subscriptionId) {
@@ -186,7 +205,7 @@ final class SmsSendService {
             String responseBody = readResponse(connection, status);
             if (status >= 200 && status < 300) {
                 Log.i(TAG, "shell bridge submitted id=" + messageId);
-                LocalMessageStore.updateStatus(context, messageId, "submitted", "已通过发送桥提交到系统");
+                LocalMessageStore.updateStatus(context, messageId, "submitted", "发送桥已提交，等待手机回执");
                 AppLog.add(context, "bridge", "发送桥已提交 id=" + messageId);
                 return true;
             }

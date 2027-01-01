@@ -107,7 +107,11 @@ public class SmsSyncService extends Service {
         PendingIntent pendingIntent = watchdogIntent(app);
         long triggerAt = System.currentTimeMillis() + ServicePowerPolicy.WATCHDOG_INTERVAL_MS;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+            try {
+                alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+            } catch (SecurityException denied) {
+                alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
+            }
         } else {
             alarm.set(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent);
         }
@@ -345,14 +349,20 @@ public class SmsSyncService extends Service {
             if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
             return;
         }
-        // frpc's heartbeat timers stop while the CPU is suspended.
+        // Power saving is the default. Keep a short CPU window for checks and retries,
+        // and only hold Wi-Fi continuously when the user explicitly chooses online mode.
         try {
+            if (Config.powerSaving(this)) {
+                releaseWakeLock(tunnelWakeLock);
+                if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+                return;
+            }
             if (tunnelWakeLock == null) {
                 PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
                 tunnelWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RemoteSms:tunnel");
                 tunnelWakeLock.setReferenceCounted(false);
             }
-            tunnelWakeLock.acquire(ServicePowerPolicy.TUNNEL_WAKE_LOCK_TIMEOUT_MS);
+            tunnelWakeLock.acquire(ServicePowerPolicy.CONTINUOUS_TUNNEL_WAKE_LOCK_TIMEOUT_MS);
             if (wifiLock == null) {
                 WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
                 if (wifi != null) wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL, "RemoteSms:wifi");
@@ -487,9 +497,8 @@ public class SmsSyncService extends Service {
                 long date = cursor.getLong(dateIndex);
                 if (date > newest) newest = date;
                 SmsPayload payload = new SmsPayload(sender, body, date, -1);
-                if (LocalMessageStore.add(this, payload)) {
-                    EmailForwarder.forwardIncoming(this, payload, "sync");
-                }
+                LocalMessageStore.add(this, payload);
+                EmailForwarder.forwardIncoming(this, payload, "sync");
             }
         } catch (Exception error) {
             Log.w(TAG, "inbox backfill failed", error);
